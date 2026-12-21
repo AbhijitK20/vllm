@@ -362,6 +362,9 @@ struct TemplateMessage<'a> {
     tool_calls: Option<Vec<TemplateToolCall>>,
     // Tool-role messages refer back to the assistant call they are answering.
     tool_call_id: Option<String>,
+    // Muse templates route an assistant message to its recipient, `user` when
+    // unset. Set to `commentary` for commentary text that carries its phase.
+    recipient: Option<&'static str>,
 }
 
 /// Chat content in the two shapes HF templates commonly expect.
@@ -432,8 +435,18 @@ fn to_template_messages<'a>(
         match message {
             ChatMessage::Assistant { content } if has_phased_text(content) => {
                 for run in phase_runs(content) {
+                    let commentary = run.iter().any(|block| {
+                        matches!(
+                            block,
+                            AssistantContentBlock::Text {
+                                phase: Some(Phase::Commentary),
+                                ..
+                            }
+                        )
+                    });
                     template_messages.push(to_template_assistant_message(
                         run,
+                        commentary.then_some("commentary"),
                         content_format,
                         multimodal,
                     )?);
@@ -509,6 +522,7 @@ fn to_template_message<'a>(
             reasoning_content: None,
             tool_calls: None,
             tool_call_id: None,
+            recipient: None,
         },
         ChatMessage::Developer { content, tools } => TemplateMessage {
             role: "developer",
@@ -518,6 +532,7 @@ fn to_template_message<'a>(
             reasoning_content: None,
             tool_calls: None,
             tool_call_id: None,
+            recipient: None,
         },
         ChatMessage::User { content } => TemplateMessage {
             role: "user",
@@ -527,9 +542,10 @@ fn to_template_message<'a>(
             reasoning_content: None,
             tool_calls: None,
             tool_call_id: None,
+            recipient: None,
         },
         ChatMessage::Assistant { content } => {
-            to_template_assistant_message(content, content_format, multimodal)?
+            to_template_assistant_message(content, None, content_format, multimodal)?
         }
         ChatMessage::ToolResponse {
             content,
@@ -549,6 +565,7 @@ fn to_template_message<'a>(
             reasoning_content: None,
             tool_calls: None,
             tool_call_id: Some(tool_call_id.clone()),
+            recipient: None,
         },
         ChatMessage::Custom { role, content } => TemplateMessage {
             role,
@@ -558,13 +575,15 @@ fn to_template_message<'a>(
             reasoning_content: None,
             tool_calls: None,
             tool_call_id: None,
+            recipient: None,
         },
     })
 }
 
-/// One assistant template message holding `content`.
+/// One assistant template message holding `content`, routed to `recipient`.
 fn to_template_assistant_message(
     content: &[AssistantContentBlock],
+    recipient: Option<&'static str>,
     content_format: ChatTemplateContentFormat,
     multimodal: Option<&MultimodalRenderInfo>,
 ) -> Result<TemplateMessage<'static>> {
@@ -588,6 +607,7 @@ fn to_template_assistant_message(
         reasoning_content: reasoning,
         tool_calls,
         tool_call_id: None,
+        recipient,
     })
 }
 
@@ -930,6 +950,7 @@ mod tests {
     fn phased_text_splits_an_assistant_message_into_template_messages() {
         let template = concat!(
             "{% for m in messages %}[{{ m.role }}",
+            "{% if m.recipient %} to={{ m.recipient }}{% endif %}",
             "{% if m.reasoning_content %} reasoning={{ m.reasoning_content }}{% endif %}",
             "{% for part in m.content %} {{ part.text }}{% endfor %}",
             "{% for call in m.tool_calls or [] %} call={{ call.function.name }}{% endfor %}",
@@ -958,7 +979,7 @@ mod tests {
         };
         expect![[r#"
             [
-                "[assistant reasoning=A. Checking. call=f][assistant reasoning=B. Done.]",
+                "[assistant to=commentary reasoning=A. Checking. call=f][assistant reasoning=B. Done.]",
                 "[assistant reasoning=A. Checking. Done. call=f]",
             ]
         "#]]
